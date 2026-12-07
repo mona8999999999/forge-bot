@@ -27,7 +27,7 @@ web_app = Flask(__name__)
 def home(): return "Forge AI bot is alive.", 200
 def run_web(): web_app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
 
-# ---- Database (Memory & Prompts) ----
+# ---- Database (فقط برای پرامپت) ----
 def db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -35,15 +35,7 @@ def db():
 
 def init_db():
     with db() as conn:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
-            CREATE TABLE IF NOT EXISTS memory (
-                chat_id INTEGER,
-                role TEXT,
-                content TEXT,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-        """)
+        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
 
 def get_setting(key, default="تو یک دستیار هوش مصنوعی فارسی‌زبان، صمیمی و خودمونی هستی."):
     with db() as conn:
@@ -54,19 +46,7 @@ def set_setting(key, value):
     with db() as conn:
         conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
 
-def save_memory(chat_id, role, content):
-    with db() as conn:
-        conn.execute("INSERT INTO memory(chat_id, role, content) VALUES(?,?,?)", (chat_id, role, content))
-        # Keep only last 10 messages per chat to save space
-        conn.execute("""DELETE FROM memory WHERE chat_id=? AND id NOT IN 
-                        (SELECT id FROM memory WHERE chat_id=? ORDER BY timestamp DESC LIMIT 10)""", (chat_id, chat_id))
-
-def get_memory(chat_id):
-    with db() as conn:
-        rows = conn.execute("SELECT role, content FROM memory WHERE chat_id=? ORDER BY timestamp ASC", (chat_id,)).fetchall()
-    return [{"role": r["role"], "content": r["content"]} for r in rows]
-
-# ---- AI Handler ----
+# ---- AI ----
 ai_client = Groq(api_key=GROQ_API_KEY)
 
 async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -82,13 +62,11 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = msg.text.replace("@" + (context.bot.username or ""), "").strip()
     if not user_text: return
 
-    # Save user message to memory
-    save_memory(msg.chat_id, "user", user_text)
-
-    # Build messages for API
     system_prompt = get_setting("system_prompt")
-    messages = [{"role": "system", "content": system_prompt}]
-    messages.extend(get_memory(msg.chat_id))
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_text}
+    ]
 
     try:
         response = ai_client.chat.completions.create(
@@ -98,9 +76,6 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
             max_tokens=500,
         )
         reply = response.choices[0].message.content.strip()
-        
-        # Save AI response to memory
-        save_memory(msg.chat_id, "assistant", reply)
         await msg.reply_text(reply)
     except Exception as e:
         log.error(f"AI error: {e}")
@@ -115,7 +90,6 @@ async def cmd_setprompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
         current = get_setting("system_prompt")
         await update.message.reply_text(f"پرامپت فعلی:\n`{current}`\n\nبرای تغییر: `/setprompt [متن جدید]`", parse_mode="Markdown")
         return
-    
     new_prompt = " ".join(context.args)
     set_setting("system_prompt", new_prompt)
     await update.message.reply_text("شخصیت جدید ذخیره شد!")
