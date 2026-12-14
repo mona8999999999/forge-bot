@@ -23,7 +23,7 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 DB_PATH = "bot.db"
 CONTEXT_FILE = "context.txt"
 
-# ---- لاگ‌ها (۴ لاگ آخر) ----
+# ---- لاگ‌ها ----
 log_history = deque(maxlen=4)
 def add_log(msg):
     log_history.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
@@ -64,30 +64,57 @@ def set_setting(key, value):
     with db() as conn:
         conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
 
+# ---- حافظه‌ی هوشمند ----
+MAX_MEMORY = 6  # حداکثر تعداد پیام‌ها قبل از خلاصه‌سازی
+
 def save_memory(chat_id, role, content):
     with db() as conn:
         conn.execute("INSERT INTO memory(chat_id, role, content) VALUES(?,?,?)", (chat_id, role, content))
-        conn.execute("""DELETE FROM memory WHERE chat_id=? AND id NOT IN 
-                        (SELECT id FROM memory WHERE chat_id=? ORDER BY timestamp DESC LIMIT 10)""", (chat_id, chat_id))
 
 def get_memory(chat_id):
     with db() as conn:
-        rows = conn.execute("SELECT role, content FROM memory WHERE chat_id=? ORDER BY timestamp ASC", (chat_id,)).fetchall()
-    return [{"role": r["role"], "content": r["content"]} for r in rows]
+        rows = conn.execute("SELECT id, role, content FROM memory WHERE chat_id=? ORDER BY id ASC", (chat_id,)).fetchall()
+    return [(r["id"], r["role"], r["content"]) for r in rows]
 
-def add_stat(chat_id):
+def clear_memory(chat_id):
     with db() as conn:
-        conn.execute("INSERT INTO stats(chat_id, count) VALUES(?,1) ON CONFLICT(chat_id) DO UPDATE SET count=count+1", (chat_id,))
+        conn.execute("DELETE FROM memory WHERE chat_id=?", (chat_id,))
 
-def get_stats():
+def replace_memory(chat_id, role, content):
     with db() as conn:
-        rows = conn.execute("SELECT chat_id, count FROM stats ORDER BY count DESC").fetchall()
-    return [(r["chat_id"], r["count"]) for r in rows]
+        conn.execute("DELETE FROM memory WHERE chat_id=?", (chat_id,))
+        conn.execute("INSERT INTO memory(chat_id, role, content) VALUES(?,?,?)", (chat_id, role, content))
+
+async def summarize_memory(chat_id):
+    """اگه حافظه از MAX_MEMORY بیشتر شد، با یه مدل سبک خلاصه‌ش کن."""
+    mem = get_memory(chat_id)
+    if len(mem) <= MAX_MEMORY:
+        return
+    
+    text = "\n".join(f"{role}: {content}" for _, role, content in mem)
+    try:
+        # از یه مدل سریع و ارزون برای خلاصه‌سازی استفاده می‌کنیم
+        resp = ai_client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": "این پیام‌ها رو خلاصه کن و فقط نکات مهم و اطلاعات کلیدی رو نگه دار. خیلی کوتاه و مفید."},
+                {"role": "user", "content": text}
+            ],
+            model="llama-3.1-8b-instant",
+            temperature=0.3,
+            max_tokens=300,
+        )
+        summary = resp.choices[0].message.content.strip()
+        replace_memory(chat_id, "assistant", f"[خلاصه‌ی حافظه: {summary}]")
+        add_log("حافظه خلاصه شد")
+    except Exception as e:
+        log.error(f"Summarize error: {e}")
+        # اگه خلاصه‌سازی خطا داد، فقط ۴ پیام آخر رو نگه دار
+        with db() as conn:
+            conn.execute("""DELETE FROM memory WHERE chat_id=? AND id NOT IN 
+                            (SELECT id FROM memory WHERE chat_id=? ORDER BY id DESC LIMIT 4)""", (chat_id, chat_id))
 
 # ---- AI ----
 ai_client = Groq(api_key=GROQ_API_KEY)
-
-# مدل پیش‌فرض: Qwen
 DEFAULT_MODEL = "qwen/qwen3.8-27b"
 
 def get_context():
@@ -98,12 +125,10 @@ def get_context():
         return ""
 
 def get_current_model():
-    # اگه کاربر مدلی انتخاب کرده بود، همون؛ وگرنه Qwen
     return get_setting("model") or DEFAULT_MODEL
 
 def is_bot_enabled():
-    val = get_setting("enabled")
-    return val != "0"
+    return get_setting("enabled") != "0"
 
 async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_bot_enabled(): return
@@ -120,6 +145,7 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     add_stat(msg.chat_id)
     save_memory(msg.chat_id, "user", user_text)
+    await summarize_memory(msg.chat_id)
 
     messages = []
     ctx = get_context()
@@ -127,12 +153,13 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
         messages.append({"role": "system", "content": ctx})
     
     history = get_memory(msg.chat_id)
-    messages.extend(history)
+    for _, role, content in history:
+        messages.append({"role": role, "content": content})
 
     try:
         model_name = get_current_model()
         response = ai_client.chat.completions.create(
-            messages=messages, model=model_name, temperature=0.8, max_tokens=800,
+            messages=messages, model=model_name, temperature=0.8, max_tokens=400,
         )
         reply = response.choices[0].message.content.strip()
         save_memory(msg.chat_id, "assistant", reply)
@@ -240,7 +267,6 @@ async def cancel_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("لغو شد.")
     return ConversationHandler.END
 
-# ---- Start ----
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("سلام! من دستیار Qwen توام.\nبرای پنل کنترل، `/panel` رو بزن.")
 
@@ -264,7 +290,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai))
 
     threading.Thread(target=run_web, daemon=True).start()
-    log.info("Qwen bot (default) with panel starting...")
+    log.info("Qwen bot with smart memory starting...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
