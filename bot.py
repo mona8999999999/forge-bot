@@ -1,6 +1,6 @@
 # language: Python 3.10+
 # file: bot.py
-# deps: python-telegram-bot==22.8, flask, openai
+# deps: python-telegram-bot==22.8, flask, groq
 
 import os
 import logging
@@ -12,10 +12,10 @@ from telegram import Update
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters, ContextTypes,
 )
-from openai import OpenAI
+from groq import Groq
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "PUT_YOUR_TOKEN_HERE")
-DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "PUT_YOUR_DEEPSEEK_KEY_HERE")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "PUT_YOUR_GROQ_KEY_HERE")
 DB_PATH = "bot.db"
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
@@ -46,11 +46,8 @@ def set_setting(key, value):
     with db() as conn:
         conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
 
-# ---- AI (DeepSeek) ----
-ai_client = OpenAI(
-    api_key=DEEPSEEK_API_KEY,
-    base_url="https://api.deepseek.com",
-)
+# ---- AI (Groq + Qwen) ----
+ai_client = Groq(api_key=GROQ_API_KEY)
 
 async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
@@ -59,34 +56,29 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is_private = msg.chat.type == "private"
     is_mentioned = context.bot.username and ("@" + context.bot.username) in msg.text
     is_reply = msg.reply_to_message and msg.reply_to_message.from_user.id == context.bot.id
-
     if not (is_private or is_mentioned or is_reply): return
 
     user_text = msg.text.replace("@" + (context.bot.username or ""), "").strip()
     if not user_text: return
 
     system_prompt = get_setting("system_prompt")
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_text}
-    ]
+    messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}]
 
     try:
         response = ai_client.chat.completions.create(
             messages=messages,
-            model="deepseek-chat",
-            temperature=0.9,
+            model="qwen/qwen3-32b",  # مدل Qwen روی Groq
+            temperature=0.8,
             max_tokens=800,
         )
-        reply = response.choices[0].message.content.strip()
-        await msg.reply_text(reply)
+        await msg.reply_text(response.choices[0].message.content.strip())
     except Exception as e:
         log.error(f"AI error: {e}")
         await msg.reply_text("مغزم یه لحظه قفل کرد. دوباره بپرس.")
 
 # ---- Commands ----
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("سلام! من دستیار DeepSeek توام. برای تغییر شخصیتم /setprompt رو بزن.")
+    await update.message.reply_text("سلام! من دستیار Qwen (روی Groq) توام. برای تغییر شخصیتم /setprompt رو بزن.")
 
 async def cmd_setprompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
@@ -107,7 +99,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai))
 
     threading.Thread(target=run_web, daemon=True).start()
-    log.info("DeepSeek bot starting...")
+    log.info("Qwen (Groq) bot starting...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
