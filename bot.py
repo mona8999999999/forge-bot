@@ -74,7 +74,7 @@ def get_stats():
     return [(r["chat_id"], r["count"]) for r in rows]
 
 # ---- حافظه‌ی هوشمند ----
-MAX_MEMORY = 6
+MAX_MEMORY = 2
 
 def save_memory(chat_id, role, content):
     if len(content) > 2000:
@@ -103,7 +103,7 @@ async def summarize_memory(chat_id):
             ],
             model="llama-3.1-8b-instant",
             temperature=0.3,
-            max_tokens=300,
+            max_tokens=200,
         )
         summary = resp.choices[0].message.content.strip()
         with db() as conn:
