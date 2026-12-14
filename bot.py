@@ -64,8 +64,17 @@ def set_setting(key, value):
     with db() as conn:
         conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
 
+def add_stat(chat_id):
+    with db() as conn:
+        conn.execute("INSERT INTO stats(chat_id, count) VALUES(?,1) ON CONFLICT(chat_id) DO UPDATE SET count=count+1", (chat_id,))
+
+def get_stats():
+    with db() as conn:
+        rows = conn.execute("SELECT chat_id, count FROM stats ORDER BY count DESC").fetchall()
+    return [(r["chat_id"], r["count"]) for r in rows]
+
 # ---- حافظه‌ی هوشمند ----
-MAX_MEMORY = 6  # حداکثر تعداد پیام‌ها قبل از خلاصه‌سازی
+MAX_MEMORY = 6
 
 def save_memory(chat_id, role, content):
     with db() as conn:
@@ -86,14 +95,12 @@ def replace_memory(chat_id, role, content):
         conn.execute("INSERT INTO memory(chat_id, role, content) VALUES(?,?,?)", (chat_id, role, content))
 
 async def summarize_memory(chat_id):
-    """اگه حافظه از MAX_MEMORY بیشتر شد، با یه مدل سبک خلاصه‌ش کن."""
     mem = get_memory(chat_id)
     if len(mem) <= MAX_MEMORY:
         return
     
     text = "\n".join(f"{role}: {content}" for _, role, content in mem)
     try:
-        # از یه مدل سریع و ارزون برای خلاصه‌سازی استفاده می‌کنیم
         resp = ai_client.chat.completions.create(
             messages=[
                 {"role": "system", "content": "این پیام‌ها رو خلاصه کن و فقط نکات مهم و اطلاعات کلیدی رو نگه دار. خیلی کوتاه و مفید."},
@@ -108,7 +115,6 @@ async def summarize_memory(chat_id):
         add_log("حافظه خلاصه شد")
     except Exception as e:
         log.error(f"Summarize error: {e}")
-        # اگه خلاصه‌سازی خطا داد، فقط ۴ پیام آخر رو نگه دار
         with db() as conn:
             conn.execute("""DELETE FROM memory WHERE chat_id=? AND id NOT IN 
                             (SELECT id FROM memory WHERE chat_id=? ORDER BY id DESC LIMIT 4)""", (chat_id, chat_id))
