@@ -46,7 +46,13 @@ def db():
 def init_db():
     with db() as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
-        conn.execute("CREATE TABLE IF NOT EXISTS memory (chat_id INTEGER, role TEXT, content TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS memory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER, 
+            role TEXT, 
+            content TEXT, 
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )""")
         conn.execute("CREATE TABLE IF NOT EXISTS stats (chat_id INTEGER PRIMARY KEY, count INTEGER DEFAULT 0)")
 
 def get_setting(key, default=None):
