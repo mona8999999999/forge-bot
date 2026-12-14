@@ -16,14 +16,12 @@ from telegram.ext import (
 )
 from groq import Groq
 
-# ---- تنظیمات ----
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "PUT_YOUR_TOKEN_HERE")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "PUT_YOUR_GROQ_KEY_HERE")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 DB_PATH = "bot.db"
 CONTEXT_FILE = "context.txt"
 
-# ---- لاگ‌ها ----
 log_history = deque(maxlen=4)
 def add_log(msg):
     log_history.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
@@ -48,9 +46,9 @@ def init_db():
         conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         conn.execute("""CREATE TABLE IF NOT EXISTS memory (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id INTEGER, 
-            role TEXT, 
-            content TEXT, 
+            chat_id INTEGER,
+            role TEXT,
+            content TEXT,
             timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
         )""")
         conn.execute("CREATE TABLE IF NOT EXISTS stats (chat_id INTEGER PRIMARY KEY, count INTEGER DEFAULT 0)")
@@ -73,51 +71,22 @@ def get_stats():
         rows = conn.execute("SELECT chat_id, count FROM stats ORDER BY count DESC").fetchall()
     return [(r["chat_id"], r["count"]) for r in rows]
 
-# ---- حافظه‌ی هوشمند ----
-MAX_MEMORY = 6
+# ---- حافظه ساده: فقط ۴ پیام آخر ----
+MAX_MEMORY = 4
 
 def save_memory(chat_id, role, content):
+    # اگه پیام خیلی طولانیه، کوتاهش کن
+    if len(content) > 2000:
+        content = content[:2000] + "..."
     with db() as conn:
         conn.execute("INSERT INTO memory(chat_id, role, content) VALUES(?,?,?)", (chat_id, role, content))
+        conn.execute("""DELETE FROM memory WHERE chat_id=? AND id NOT IN
+                        (SELECT id FROM memory WHERE chat_id=? ORDER BY id DESC LIMIT ?)""", (chat_id, chat_id, MAX_MEMORY))
 
 def get_memory(chat_id):
     with db() as conn:
-        rows = conn.execute("SELECT id, role, content FROM memory WHERE chat_id=? ORDER BY id ASC", (chat_id,)).fetchall()
-    return [(r["id"], r["role"], r["content"]) for r in rows]
-
-def clear_memory(chat_id):
-    with db() as conn:
-        conn.execute("DELETE FROM memory WHERE chat_id=?", (chat_id,))
-
-def replace_memory(chat_id, role, content):
-    with db() as conn:
-        conn.execute("DELETE FROM memory WHERE chat_id=?", (chat_id,))
-        conn.execute("INSERT INTO memory(chat_id, role, content) VALUES(?,?,?)", (chat_id, role, content))
-
-async def summarize_memory(chat_id):
-    mem = get_memory(chat_id)
-    if len(mem) <= MAX_MEMORY:
-        return
-    
-    text = "\n".join(f"{role}: {content}" for _, role, content in mem)
-    try:
-        resp = ai_client.chat.completions.create(
-            messages=[
-                {"role": "system", "content": "این پیام‌ها رو خلاصه کن و فقط نکات مهم و اطلاعات کلیدی رو نگه دار. خیلی کوتاه و مفید."},
-                {"role": "user", "content": text}
-            ],
-            model="llama-3.1-8b-instant",
-            temperature=0.3,
-            max_tokens=300,
-        )
-        summary = resp.choices[0].message.content.strip()
-        replace_memory(chat_id, "assistant", f"[خلاصه‌ی حافظه: {summary}]")
-        add_log("حافظه خلاصه شد")
-    except Exception as e:
-        log.error(f"Summarize error: {e}")
-        with db() as conn:
-            conn.execute("""DELETE FROM memory WHERE chat_id=? AND id NOT IN 
-                            (SELECT id FROM memory WHERE chat_id=? ORDER BY id DESC LIMIT 4)""", (chat_id, chat_id))
+        rows = conn.execute("SELECT role, content FROM memory WHERE chat_id=? ORDER BY id ASC", (chat_id,)).fetchall()
+    return [{"role": r["role"], "content": r["content"]} for r in rows]
 
 # ---- AI ----
 ai_client = Groq(api_key=GROQ_API_KEY)
@@ -126,7 +95,9 @@ DEFAULT_MODEL = "qwen/qwen3.8-27b"
 def get_context():
     try:
         with open(CONTEXT_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
+            txt = f.read().strip()
+            # اگه context خیلی طولانیه، فقط ۱۵۰۰ کاراکتر اولش رو بردار
+            return txt[:1500]
     except:
         return ""
 
@@ -151,16 +122,12 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     add_stat(msg.chat_id)
     save_memory(msg.chat_id, "user", user_text)
-    await summarize_memory(msg.chat_id)
 
     messages = []
     ctx = get_context()
     if ctx:
         messages.append({"role": "system", "content": ctx})
-    
-    history = get_memory(msg.chat_id)
-    for _, role, content in history:
-        messages.append({"role": role, "content": content})
+    messages.extend(get_memory(msg.chat_id))
 
     try:
         model_name = get_current_model()
@@ -174,7 +141,13 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         log.error(f"AI error: {e}")
         add_log(f"خطا: {str(e)[:60]}")
-        await msg.reply_text("مغزم یه لحظه قفل کرد. دوباره بپرس.")
+        # اگه خطای ۴۱۳ بود، حافظه رو پاک کن تا مشکل حل بشه
+        if "413" in str(e) or "rate_limit" in str(e).lower():
+            with db() as conn:
+                conn.execute("DELETE FROM memory WHERE chat_id=?", (msg.chat_id,))
+            await msg.reply_text("حافظه‌م پر شده بود، پاکش کردم. دوباره بپرس.")
+        else:
+            await msg.reply_text("مغزم یه لحظه قفل کرد. دوباره بپرس.")
 
 # ---- پنل کنترل ----
 async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -276,7 +249,6 @@ async def cancel_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("سلام! من دستیار Qwen توام.\nبرای پنل کنترل، `/panel` رو بزن.")
 
-# ---- Main ----
 def main():
     init_db()
     app = Application.builder().token(BOT_TOKEN).build()
@@ -296,7 +268,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai))
 
     threading.Thread(target=run_web, daemon=True).start()
-    log.info("Qwen bot with smart memory starting...")
+    log.info("Bot starting...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
