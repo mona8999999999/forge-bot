@@ -67,7 +67,7 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         response = ai_client.chat.completions.create(
             messages=messages,
-            model="qwen/qwen3-32b",  # مدل Qwen روی Groq
+            model="qwen/qwen3.8-27b",  # مدل Qwen روی Groq
             temperature=0.8,
             max_tokens=800,
         )
