@@ -16,12 +16,14 @@ from telegram.ext import (
 )
 from groq import Groq
 
+# ---- تنظیمات ----
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "PUT_YOUR_TOKEN_HERE")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "PUT_YOUR_GROQ_KEY_HERE")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 DB_PATH = "bot.db"
 CONTEXT_FILE = "context.txt"
 
+# ---- لاگ‌ها ----
 log_history = deque(maxlen=4)
 def add_log(msg):
     log_history.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
@@ -71,11 +73,10 @@ def get_stats():
         rows = conn.execute("SELECT chat_id, count FROM stats ORDER BY count DESC").fetchall()
     return [(r["chat_id"], r["count"]) for r in rows]
 
-# ---- حافظه ساده: فقط ۴ پیام آخر ----
-MAX_MEMORY = 4
+# ---- حافظه‌ی هوشمند ----
+MAX_MEMORY = 6
 
 def save_memory(chat_id, role, content):
-    # اگه پیام خیلی طولانیه، کوتاهش کن
     if len(content) > 2000:
         content = content[:2000] + "..."
     with db() as conn:
@@ -88,6 +89,33 @@ def get_memory(chat_id):
         rows = conn.execute("SELECT role, content FROM memory WHERE chat_id=? ORDER BY id ASC", (chat_id,)).fetchall()
     return [{"role": r["role"], "content": r["content"]} for r in rows]
 
+async def summarize_memory(chat_id):
+    mem = get_memory(chat_id)
+    if len(mem) <= MAX_MEMORY:
+        return
+    
+    text = "\n".join(f"{m['role']}: {m['content']}" for m in mem)
+    try:
+        resp = ai_client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": "این پیام‌ها رو خلاصه کن و فقط نکات مهم و اطلاعات کلیدی رو نگه دار. خیلی کوتاه و مفید."},
+                {"role": "user", "content": text}
+            ],
+            model="llama-3.1-8b-instant",
+            temperature=0.3,
+            max_tokens=300,
+        )
+        summary = resp.choices[0].message.content.strip()
+        with db() as conn:
+            conn.execute("DELETE FROM memory WHERE chat_id=?", (chat_id,))
+            conn.execute("INSERT INTO memory(chat_id, role, content) VALUES(?,?,?)", (chat_id, "assistant", f"[خلاصه‌ی حافظه: {summary}]"))
+        add_log("حافظه خلاصه شد")
+    except Exception as e:
+        log.error(f"Summarize error: {e}")
+        with db() as conn:
+            conn.execute("""DELETE FROM memory WHERE chat_id=? AND id NOT IN
+                            (SELECT id FROM memory WHERE chat_id=? ORDER BY id DESC LIMIT 4)""", (chat_id, chat_id))
+
 # ---- AI ----
 ai_client = Groq(api_key=GROQ_API_KEY)
 DEFAULT_MODEL = "qwen/qwen3.8-27b"
@@ -95,9 +123,7 @@ DEFAULT_MODEL = "qwen/qwen3.8-27b"
 def get_context():
     try:
         with open(CONTEXT_FILE, "r", encoding="utf-8") as f:
-            txt = f.read().strip()
-            # اگه context خیلی طولانیه، فقط ۱۵۰۰ کاراکتر اولش رو بردار
-            return txt[:1500]
+            return f.read().strip()
     except:
         return ""
 
@@ -124,9 +150,11 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_memory(msg.chat_id, "user", user_text)
 
     messages = []
+    # اولویت اول: context.txt (جیل‌بریک)
     ctx = get_context()
     if ctx:
         messages.append({"role": "system", "content": ctx})
+    # دوم: حافظه
     messages.extend(get_memory(msg.chat_id))
 
     try:
@@ -141,7 +169,6 @@ async def handle_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         log.error(f"AI error: {e}")
         add_log(f"خطا: {str(e)[:60]}")
-        # اگه خطای ۴۱۳ بود، حافظه رو پاک کن تا مشکل حل بشه
         if "413" in str(e) or "rate_limit" in str(e).lower():
             with db() as conn:
                 conn.execute("DELETE FROM memory WHERE chat_id=?", (msg.chat_id,))
@@ -268,7 +295,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai))
 
     threading.Thread(target=run_web, daemon=True).start()
-    log.info("Bot starting...")
+    log.info("Bot with jailbreak context starting...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
